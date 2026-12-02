@@ -26,7 +26,8 @@ for _mod in ("torch", "numpy", "datasets", "peft", "transformers"):
 
 from src.evaluate import (build_gallery_table, build_results_header,
                           gallery_cell, judge_pairwise, md_escape,
-                          most_repeated_sentence, run_judge)  # noqa: E402
+                          most_repeated_sentence, parse_args,
+                          resolve_judge_model, run_judge)  # noqa: E402
 
 
 # --- Fake OpenAI client ---------------------------------------------------
@@ -314,3 +315,41 @@ class TestRunJudge:
         _install_fake_openai(monkeypatch, [])
         monkeypatch.setenv("JUDGE_API_KEY", "test-key")
         assert run_judge([], "gpt-4o-mini") == {"tuned": 0, "base": 0, "tie": 0}
+
+
+# --- --judge-model flag + resolve_judge_model ------------------------------
+
+
+def _parse(monkeypatch, argv):
+    monkeypatch.setattr(sys, "argv", ["evaluate.py", *argv])
+    return parse_args()
+
+
+class TestJudgeModelFlag:
+    def test_defaults_to_none(self, monkeypatch):
+        args = _parse(monkeypatch, [])
+        assert args.judge_model is None
+        assert args.judge is False
+
+    def test_explicit_value_is_parsed(self, monkeypatch):
+        args = _parse(monkeypatch, ["--judge", "--judge-model",
+                                    "Qwen/Qwen2.5-7B-Instruct"])
+        assert args.judge is True
+        assert args.judge_model == "Qwen/Qwen2.5-7B-Instruct"
+
+    def test_cli_value_beats_env(self, monkeypatch):
+        monkeypatch.setenv("JUDGE_MODEL", "gpt-4o")
+        assert resolve_judge_model("llama-3-8b") == "llama-3-8b"
+
+    def test_env_used_when_no_cli_value(self, monkeypatch):
+        monkeypatch.setenv("JUDGE_MODEL", "gpt-4o")
+        assert resolve_judge_model(None) == "gpt-4o"
+
+    def test_default_when_neither_set(self, monkeypatch):
+        monkeypatch.delenv("JUDGE_MODEL", raising=False)
+        assert resolve_judge_model(None) == "gpt-4o-mini"
+        assert resolve_judge_model() == "gpt-4o-mini"
+
+    def test_empty_cli_value_falls_back_to_env(self, monkeypatch):
+        monkeypatch.setenv("JUDGE_MODEL", "gpt-4o")
+        assert resolve_judge_model("") == "gpt-4o"

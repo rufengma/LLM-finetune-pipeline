@@ -48,6 +48,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--judge", action="store_true",
                    help="Run LLM-as-judge pairwise comparison (needs .env)")
+    p.add_argument("--judge-model", default=None,
+                   help="Judge model name for --judge; overrides the "
+                        "JUDGE_MODEL env var (default: gpt-4o-mini)")
     p.add_argument("--rouge", action="store_true",
                    help="Score ROUGE-1/2/L of base vs tuned generations on "
                         "the summarization subset of the held-out set")
@@ -107,6 +110,13 @@ def judge_pairwise(client, judge_model: str, instruction: str,
     except Exception as e:  # noqa: BLE001 - judge is best-effort
         print(f"  [judge] call failed: {e}")
         return None
+
+
+def resolve_judge_model(cli_value: str | None = None) -> str:
+    """Which model the LLM judge uses: explicit --judge-model wins, then
+    the JUDGE_MODEL env var, then the built-in default. Pure function so
+    the precedence is unit-testable without touching the environment."""
+    return cli_value or os.environ.get("JUDGE_MODEL", "gpt-4o-mini")
 
 
 def run_judge(samples: list, judge_model: str) -> dict:
@@ -373,7 +383,7 @@ def main() -> None:
                   "skipping ROUGE section.")
 
     # --- 4. Optional LLM judge (appended at the end) ---
-    judge_model = os.environ.get("JUDGE_MODEL", "gpt-4o-mini")
+    judge_model = resolve_judge_model(args.judge_model)
     if args.judge:
         wins = run_judge(samples, judge_model)
         total = sum(wins.values())

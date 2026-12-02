@@ -340,7 +340,9 @@ cp .env.example .env   # fill in JUDGE_API_KEY / JUDGE_BASE_URL / JUDGE_MODEL
 
 Each pair is judged in **both orders**; a win counts only when the judge
 agrees in both orderings (mitigates position bias). Works with OpenAI, vLLM,
-Ollama, or any OpenAI-compatible endpoint.
+Ollama, or any OpenAI-compatible endpoint. Pick the judge model per run with
+`--judge-model <name>` (overrides `JUDGE_MODEL`); without it, `JUDGE_MODEL`
+from `.env` is used, defaulting to `gpt-4o-mini`.
 
 ## ROUGE on the summarization subset (optional)
 
