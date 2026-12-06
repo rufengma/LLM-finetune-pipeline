@@ -51,6 +51,14 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--judge-model", default=None,
                    help="Judge model name for --judge; overrides the "
                         "JUDGE_MODEL env var (default: gpt-4o-mini)")
+    p.add_argument("--judge-local", action="store_true",
+                   help="Judge with a locally loaded model instead of the "
+                        "OpenAI-compatible API (no JUDGE_API_KEY needed; "
+                        "reuses --model-id unless --judge-local-model is "
+                        "given)")
+    p.add_argument("--judge-local-model", default=None,
+                   help="Local judge model id for --judge-local (default: "
+                        "reuse --model-id)")
     p.add_argument("--rouge", action="store_true",
                    help="Score ROUGE-1/2/L of base vs tuned generations on "
                         "the summarization subset of the held-out set")
@@ -119,6 +127,100 @@ def resolve_judge_model(cli_value: str | None = None) -> str:
     return cli_value or os.environ.get("JUDGE_MODEL", "gpt-4o-mini")
 
 
+_JUDGE_INSTRUCTION = (
+    "You are a fair evaluator. Compare two assistant responses to the same "
+    "instruction and reply with ONLY the letter A or B for the better "
+    "response (helpfulness, correctness, clarity)."
+)
+
+
+def build_judge_prompt(instruction: str, resp_a: str, resp_b: str) -> str:
+    """Plain-text judge prompt: the instruction plus both responses.
+
+    Same wording as the API judge's system+user messages, flattened into
+    one completion prompt so a local model can judge without an API.
+    Rendered through build_prompt() (alpaca/chatml) by the caller."""
+    return (f"{_JUDGE_INSTRUCTION}\n\nInstruction:\n{instruction}\n\n"
+            f"Response A:\n{resp_a}\n\nResponse B:\n{resp_b}\n\n"
+            "Which is better? Reply with only A or B.")
+
+
+_VERDICT_RE = re.compile(r"\b([AB])\b", re.IGNORECASE)
+
+
+def parse_judge_verdict(text: str | None) -> str | None:
+    """First standalone A/B token in generated text, or None.
+
+    A local model answers in free text ("Response B is better because...")
+    instead of a bare letter, so the verdict is the first standalone A or
+    B -- "Both are good" has no standalone A/B and counts as no verdict.
+    Pure function so the parsing is unit-testable without a model."""
+    if not text:
+        return None
+    m = _VERDICT_RE.search(text)
+    return m.group(1).upper() if m else None
+
+
+def judge_pairwise_local(generate_fn, instruction: str,
+                         resp_a: str, resp_b: str,
+                         template: str = "alpaca") -> str | None:
+    """Ask a local model which response is better. Returns 'A', 'B', or None.
+
+    ``generate_fn`` maps a rendered prompt to generated text -- in main()
+    it wraps ``generate(model, tokenizer, prompt, max_new_tokens)``; taking
+    it as a parameter keeps this testable without loading a model."""
+    prompt = build_prompt(build_judge_prompt(instruction, resp_a, resp_b),
+                          template=template)
+    try:
+        return parse_judge_verdict(generate_fn(prompt))
+    except Exception as e:  # noqa: BLE001 - judge is best-effort
+        print(f"  [judge] local call failed: {e}")
+        return None
+
+
+def run_judge_with(samples: list, judge_fn) -> dict:
+    """Double-ordered pairwise judging over ``samples``.
+
+    ``judge_fn(instruction, resp_a, resp_b)`` returns 'A', 'B', or None.
+    Each pair is judged in both orders; a win counts only when the judge
+    agrees in both orderings (mitigates position bias). Shared by the API
+    judge (run_judge) and the local-model judge (run_judge_local) so the
+    counting logic cannot drift between backends."""
+    wins = {"tuned": 0, "base": 0, "tie": 0}
+    for s in samples:
+        v1 = judge_fn(s["instruction"], s["tuned"], s["base"])
+        v2 = judge_fn(s["instruction"], s["base"], s["tuned"])
+        if v1 == "A" and v2 == "B":
+            wins["tuned"] += 1
+        elif v1 == "B" and v2 == "A":
+            wins["base"] += 1
+        else:
+            wins["tie"] += 1
+    return wins
+
+
+def resolve_judge_local_model(cli_value: str | None = None,
+                              model_id: str = "") -> str:
+    """Which local model judges: explicit --judge-local-model wins, else
+    reuse the model being evaluated (no second download). Pure function."""
+    return cli_value or model_id
+
+
+def run_judge_local(samples: list, model, tokenizer,
+                    template: str = "alpaca") -> dict:
+    """Win-rate judging with a locally loaded model (no API key).
+
+    Generates a short (8-token) greedy verdict per ordering; the judge
+    prompt is rendered with the same template the adapter was trained with
+    so an instruction-tuned judge sees its native format."""
+    return run_judge_with(
+        samples,
+        lambda i, a, b: judge_pairwise_local(
+            lambda prompt: generate(model, tokenizer, prompt, 8),
+            i, a, b, template=template),
+    )
+
+
 def run_judge(samples: list, judge_model: str) -> dict:
     from dotenv import load_dotenv
     from openai import OpenAI
@@ -130,19 +232,10 @@ def run_judge(samples: list, judge_model: str) -> dict:
     client = OpenAI(api_key=api_key,
                     base_url=os.environ.get("JUDGE_BASE_URL", "https://api.openai.com/v1"))
 
-    wins = {"tuned": 0, "base": 0, "tie": 0}
-    # Present each pair in both orders to mitigate position bias; a win only
-    # counts if the judge is consistent across both orderings.
-    for s in samples:
-        v1 = judge_pairwise(client, judge_model, s["instruction"], s["tuned"], s["base"])
-        v2 = judge_pairwise(client, judge_model, s["instruction"], s["base"], s["tuned"])
-        if v1 == "A" and v2 == "B":
-            wins["tuned"] += 1
-        elif v1 == "B" and v2 == "A":
-            wins["base"] += 1
-        else:
-            wins["tie"] += 1
-    return wins
+    return run_judge_with(
+        samples,
+        lambda i, a, b: judge_pairwise(client, judge_model, i, a, b),
+    )
 
 
 def md_escape(text: str, limit: int = 600) -> str:
@@ -383,23 +476,56 @@ def main() -> None:
                   "skipping ROUGE section.")
 
     # --- 4. Optional LLM judge (appended at the end) ---
-    judge_model = resolve_judge_model(args.judge_model)
     if args.judge:
-        wins = run_judge(samples, judge_model)
+        if args.judge_local:
+            judge_model_id = resolve_judge_local_model(
+                args.judge_local_model, args.model_id)
+            if judge_model_id == args.model_id:
+                # No second download: judge with the base model already loaded.
+                judge_model_obj, judge_tokenizer = base_model, tokenizer
+                print(f"Local judge: reusing base model ({judge_model_id})")
+            else:
+                judge_tokenizer = ensure_pad_token(
+                    AutoTokenizer.from_pretrained(judge_model_id,
+                                                  trust_remote_code=True))
+                judge_tokenizer.padding_side = "right"
+                judge_model_obj = AutoModelForCausalLM.from_pretrained(
+                    judge_model_id, trust_remote_code=True, dtype=dtype,
+                    device_map="auto" if torch.cuda.is_available() else None)
+                judge_model_obj.eval()
+                print(f"Local judge: loaded {judge_model_id}")
+            wins = run_judge_local(samples, judge_model_obj, judge_tokenizer,
+                                   template=args.prompt_template)
+            judge_label = f"{judge_model_id} (local model)"
+            judge_note = (
+                f"> Judged locally by `{judge_model_id}` -- no API key "
+                "needed. Each pair was judged in both orders; a win counts "
+                "only when the judge agreed in both orderings. A small local "
+                "judge (especially the same base model being evaluated) is "
+                "noisy -- treat the win rate as a rough signal, and pass "
+                "`--judge-local-model` with a stronger instruction-tuned "
+                "model for real comparisons.")
+        else:
+            judge_model = resolve_judge_model(args.judge_model)
+            wins = run_judge(samples, judge_model)
+            judge_label = judge_model
+            judge_note = (
+                "> Each pair was judged in both orders; a win counts only "
+                "when the judge agreed in both orderings (mitigates "
+                "position bias).")
         total = sum(wins.values())
-        print(f"\nLLM-as-judge ({judge_model}): tuned wins {wins['tuned']}/{total}, "
+        print(f"\nLLM-as-judge ({judge_label}): tuned wins {wins['tuned']}/{total}, "
               f"base wins {wins['base']}/{total}, ties {wins['tie']}/{total}")
         with open(results_path, "a", encoding="utf-8") as f:
             f.write("\n".join([
                 "",
-                f"## LLM-as-judge pairwise win rate (`{judge_model}`)",
+                f"## LLM-as-judge pairwise win rate (`{judge_label}`)",
                 "",
                 f"- Tuned wins: **{wins['tuned']}/{total}**",
                 f"- Base wins: {wins['base']}/{total}",
                 f"- Ties / inconsistent: {wins['tie']}/{total}",
                 "",
-                "> Each pair was judged in both orders; a win counts only when the "
-                "judge agreed in both orderings (mitigates position bias).",
+                judge_note,
                 "",
             ]))
 

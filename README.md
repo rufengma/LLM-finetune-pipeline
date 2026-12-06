@@ -344,6 +344,17 @@ Ollama, or any OpenAI-compatible endpoint. Pick the judge model per run with
 `--judge-model <name>` (overrides `JUDGE_MODEL`); without it, `JUDGE_MODEL`
 from `.env` is used, defaulting to `gpt-4o-mini`.
 
+No API key? `evaluate.py --judge --judge-local` judges with a locally loaded
+model instead — by default it reuses `--model-id` (no second download), or
+pass `--judge-local-model <id>` for a different model. The local judge
+generates a short greedy verdict ("A"/"B") from the same judge prompt,
+rendered with the adapter's prompt template. Honest caveat: a small local
+judge — especially the same base model being evaluated — is noisy, so treat
+its win rate as a rough signal; for real comparisons use a stronger
+instruction-tuned judge model via `--judge-local-model` (or the API judge
+above). The `results.md` judge section is labelled `(local model)` when the
+local backend ran.
+
 ## ROUGE on the summarization subset (optional)
 
 `evaluate.py --rouge` scores base vs tuned generations with ROUGE-1/2/L

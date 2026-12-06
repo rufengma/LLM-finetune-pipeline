@@ -2,10 +2,12 @@
 
 ``src/evaluate.py`` imports torch, datasets, peft and transformers at module
 level, but the helpers covered here (``md_escape``,
-``build_results_header``, ``judge_pairwise``, ``run_judge``) never touch a
-model. Heavy deps are stubbed with MagicMock so the suite runs on a plain
-interpreter -- no torch/GPU required, and the judge path is exercised with a
-scripted fake OpenAI client instead of a real API.
+``build_results_header``, ``judge_pairwise``, ``run_judge``,
+``parse_judge_verdict``, ``build_judge_prompt``, ``judge_pairwise_local``,
+``run_judge_with``) never touch a model. Heavy deps are stubbed with
+MagicMock so the suite runs on a plain interpreter -- no torch/GPU required,
+and the judge path is exercised with a scripted fake OpenAI client (API
+judge) or a scripted generate function (local judge) instead of a real model.
 
 ``heldout_loss`` / ``generate`` / ``main`` intentionally stay out of scope:
 they need a real model, tokenizer and held-out dataset.
@@ -24,10 +26,13 @@ import pytest
 for _mod in ("torch", "numpy", "datasets", "peft", "transformers"):
     sys.modules.setdefault(_mod, MagicMock())
 
-from src.evaluate import (build_gallery_table, build_results_header,
-                          gallery_cell, judge_pairwise, md_escape,
+from src.evaluate import (build_gallery_table, build_judge_prompt,
+                          build_results_header, gallery_cell,
+                          judge_pairwise, judge_pairwise_local, md_escape,
                           most_repeated_sentence, parse_args,
-                          resolve_judge_model, run_judge)  # noqa: E402
+                          parse_judge_verdict, resolve_judge_local_model,
+                          resolve_judge_model, run_judge,
+                          run_judge_with)  # noqa: E402
 
 
 # --- Fake OpenAI client ---------------------------------------------------
@@ -353,3 +358,122 @@ class TestJudgeModelFlag:
     def test_empty_cli_value_falls_back_to_env(self, monkeypatch):
         monkeypatch.setenv("JUDGE_MODEL", "gpt-4o")
         assert resolve_judge_model("") == "gpt-4o"
+
+
+# --- local-model judge: parse_judge_verdict / build_judge_prompt --------
+
+class TestParseJudgeVerdict:
+    def test_bare_letter(self):
+        assert parse_judge_verdict("A") == "A"
+        assert parse_judge_verdict("B") == "B"
+
+    def test_lowercase_is_uppercased(self):
+        assert parse_judge_verdict("b") == "B"
+
+    def test_free_text_verdict_uses_first_standalone_letter(self):
+        assert parse_judge_verdict("Response B is better because it is clearer.") == "B"
+        assert parse_judge_verdict("The answer is A.") == "A"
+
+    def test_no_standalone_letter_returns_none(self):
+        for text in ("Both are equally good", "tie", "", "Neither response helps"):
+            assert parse_judge_verdict(text) is None
+
+    def test_none_input_returns_none(self):
+        assert parse_judge_verdict(None) is None
+
+
+class TestBuildJudgePrompt:
+    def test_carries_instruction_and_both_responses(self):
+        prompt = build_judge_prompt("Summarize this", "tuned text", "base text")
+        assert "Summarize this" in prompt
+        assert "Response A:\ntuned text" in prompt
+        assert "Response B:\nbase text" in prompt
+        assert "ONLY the letter A or B" in prompt
+
+
+# --- local-model judge: judge_pairwise_local / run_judge_with -------------
+
+def _scripted_generate(outputs):
+    """Fake generate_fn: returns scripted text in order, records prompts."""
+    queue = list(outputs)
+    calls = []
+
+    def generate_fn(prompt):
+        calls.append(prompt)
+        return queue.pop(0)
+
+    generate_fn.calls = calls
+    return generate_fn
+
+
+class TestJudgePairwiseLocal:
+    def test_returns_verdict_from_generated_text(self):
+        gen = _scripted_generate(["Response B is better."])
+        assert judge_pairwise_local(gen, "Do X", "resp A", "resp B") == "B"
+
+    def test_prompt_uses_alpaca_template_by_default(self):
+        gen = _scripted_generate(["A"])
+        judge_pairwise_local(gen, "Do X", "resp A", "resp B")
+        assert gen.calls[0].startswith("### Instruction:\nYou are a fair evaluator")
+        assert "Response A:\nresp A" in gen.calls[0]
+        assert "Response B:\nresp B" in gen.calls[0]
+
+    def test_no_verdict_returns_none(self):
+        gen = _scripted_generate(["Both are equally good."])
+        assert judge_pairwise_local(gen, "Do X", "a", "b") is None
+
+    def test_generation_failure_returns_none(self):
+        def failing(prompt):
+            raise RuntimeError("model blew up")
+
+        assert judge_pairwise_local(failing, "Do X", "a", "b") is None
+
+
+class TestRunJudgeWith:
+    def test_counts_tuned_base_and_tie_wins(self):
+        # Same scripted scenario as TestRunJudge: tuned, base, inconsistent.
+        verdicts = iter(["A", "B", "B", "A", "A", "A"])
+        samples = [_make_sample(f"Q{i}") for i in range(3)]
+        assert run_judge_with(samples, lambda i, a, b: next(verdicts)) == {
+            "tuned": 1, "base": 1, "tie": 1,
+        }
+
+    def test_none_verdicts_count_as_tie(self):
+        samples = [_make_sample()]
+        assert run_judge_with(samples, lambda i, a, b: None) == {
+            "tuned": 0, "base": 0, "tie": 1,
+        }
+
+    def test_empty_samples_returns_zero_counts(self):
+        assert run_judge_with([], lambda i, a, b: "A") == {
+            "tuned": 0, "base": 0, "tie": 0,
+        }
+
+
+# --- --judge-local flags + resolve_judge_local_model ----------------------
+
+class TestJudgeLocalFlags:
+    def test_defaults_off(self, monkeypatch):
+        args = _parse(monkeypatch, [])
+        assert args.judge_local is False
+        assert args.judge_local_model is None
+
+    def test_judge_local_flag_is_parsed(self, monkeypatch):
+        args = _parse(monkeypatch, ["--judge", "--judge-local"])
+        assert args.judge is True
+        assert args.judge_local is True
+        assert args.judge_local_model is None
+
+    def test_judge_local_model_is_parsed(self, monkeypatch):
+        args = _parse(monkeypatch, ["--judge", "--judge-local",
+                                    "--judge-local-model",
+                                    "Qwen/Qwen2.5-7B-Instruct"])
+        assert args.judge_local_model == "Qwen/Qwen2.5-7B-Instruct"
+
+    def test_explicit_local_model_wins(self):
+        assert resolve_judge_local_model("Qwen/Qwen2.5-7B-Instruct", "gpt2") == (
+            "Qwen/Qwen2.5-7B-Instruct")
+
+    def test_reuses_model_under_eval_when_no_cli_value(self):
+        assert resolve_judge_local_model(None, "gpt2") == "gpt2"
+        assert resolve_judge_local_model("", "gpt2") == "gpt2"
