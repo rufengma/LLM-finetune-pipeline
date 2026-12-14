@@ -26,7 +26,7 @@ from peft import PeftModel
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import build_prompt, ensure_pad_token, make_tokenize_fn, set_seed  # noqa: E402
+from common import build_prompt, decode_generated, ensure_pad_token, make_tokenize_fn, set_seed  # noqa: E402
 from rouge import mean_rouge, score_rouge, summarization_subset  # noqa: E402
 
 
@@ -90,12 +90,12 @@ def heldout_loss(model, tokenizer, test_ds, max_len, template: str = "alpaca") -
 @torch.no_grad()
 def generate(model, tokenizer, prompt: str, max_new_tokens: int) -> str:
     inputs = tokenizer(prompt, return_tensors="pt")
+    prompt_length = inputs["input_ids"].shape[1]
     if next(model.parameters()).is_cuda:
         inputs = {k: v.cuda() for k, v in inputs.items()}
     out = model.generate(**inputs, max_new_tokens=max_new_tokens,
                          do_sample=False, pad_token_id=tokenizer.pad_token_id)
-    text = tokenizer.decode(out[0], skip_special_tokens=True)
-    return text[len(prompt):].strip()
+    return decode_generated(tokenizer, out[0], prompt_length)
 
 
 def judge_pairwise(client, judge_model: str, instruction: str,

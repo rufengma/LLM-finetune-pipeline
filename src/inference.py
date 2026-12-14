@@ -18,7 +18,7 @@ from peft import PeftModel
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import build_prompt, ensure_pad_token  # noqa: E402
+from common import build_prompt, decode_generated, ensure_pad_token  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
@@ -61,6 +61,7 @@ def answer(model, tokenizer, instruction: str, max_new_tokens: int,
            template: str = "alpaca") -> str:
     prompt = build_prompt(instruction, template=template)
     inputs = tokenizer(prompt, return_tensors="pt")
+    prompt_length = inputs["input_ids"].shape[1]
     if next(model.parameters()).is_cuda:
         inputs = {k: v.cuda() for k, v in inputs.items()}
     out = model.generate(
@@ -70,7 +71,7 @@ def answer(model, tokenizer, instruction: str, max_new_tokens: int,
         # triggers a transformers warning
         **({"temperature": temperature, "top_p": top_p} if temperature > 0 else {}),
     )
-    return tokenizer.decode(out[0], skip_special_tokens=True)[len(prompt):].strip()
+    return decode_generated(tokenizer, out[0], prompt_length)
 
 
 def main() -> None:

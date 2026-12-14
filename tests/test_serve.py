@@ -8,10 +8,10 @@ Note on stubbing: like the other test modules, heavy deps are stubbed
 with MagicMock. The real ``src/inference.py`` decorates ``answer()``
 with ``@torch.no_grad()``, which a mocked torch turns into a MagicMock,
 so the tests inject a small fake ``inference`` module that re-implements
-the same contract (render prompt -> generate -> decode -> strip prompt)
-on top of the real ``common.build_prompt``. The real ``answer()`` path
-is exercised by the live smoke run (tiny random model + curl) documented
-in the README.
+the same contract (render prompt -> generate -> decode new tokens only)
+on top of the real ``common.build_prompt``/``decode_generated``. The real
+``answer()`` path is exercised by the live smoke run (tiny random model +
+curl) documented in the README.
 """
 
 import sys
@@ -27,7 +27,7 @@ from fastapi.testclient import TestClient
 for _mod in ("torch", "numpy", "datasets", "peft", "transformers"):
     sys.modules.setdefault(_mod, MagicMock())
 
-from src.common import build_prompt  # noqa: E402
+from src.common import build_prompt, decode_generated  # noqa: E402
 
 _fake_inference = types.ModuleType("inference")
 
@@ -36,6 +36,7 @@ def _fake_answer(model, tokenizer, instruction, max_new_tokens,
                  temperature, top_p, template="alpaca"):
     prompt = build_prompt(instruction, template=template)
     inputs = tokenizer(prompt, return_tensors="pt")
+    prompt_length = len(inputs["input_ids"])
     if next(model.parameters()).is_cuda:
         inputs = {k: v.cuda() for k, v in inputs.items()}
     out = model.generate(
@@ -43,7 +44,7 @@ def _fake_answer(model, tokenizer, instruction, max_new_tokens,
         do_sample=temperature > 0, pad_token_id=tokenizer.pad_token_id,
         **({"temperature": temperature, "top_p": top_p} if temperature > 0 else {}),
     )
-    return tokenizer.decode(out[0], skip_special_tokens=True)[len(prompt):].strip()
+    return decode_generated(tokenizer, out[0], prompt_length)
 
 
 _fake_inference.answer = _fake_answer
@@ -55,8 +56,9 @@ from src.serve import create_app, parse_args  # noqa: E402
 
 
 class StubTokenizer:
-    """Echoes the rendered prompt back plus a canned reply, so the
-    ``answer()`` slicing (``decoded[len(prompt):]``) yields the reply."""
+    """Prompt encodes to ids [1, 2]; the stub model appends id 3, which
+    decodes to the canned reply -- so token-sliced decoding of the new
+    tokens yields exactly the reply."""
 
     def __init__(self):
         self.pad_token_id = 0
@@ -67,7 +69,7 @@ class StubTokenizer:
         return {"input_ids": [1, 2], "attention_mask": [1, 1]}
 
     def decode(self, ids, skip_special_tokens=True):
-        return self.last_prompt + "stub reply"
+        return "".join("stub reply" if i == 3 else "" for i in ids)
 
 
 class StubModel:

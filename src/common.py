@@ -102,6 +102,19 @@ def ensure_pad_token(tokenizer):
     return tokenizer
 
 
+def decode_generated(tokenizer, output_ids, prompt_length: int) -> str:
+    """Decode only the newly generated tokens of a ``generate()`` output.
+
+    Slice by token count, not by decoded character length: decoding the
+    full sequence with ``skip_special_tokens=True`` drops markers such as
+    ChatML's ``<|im_start|>``/``<|im_end|>`` (and any BOS) from the prompt
+    text, so ``decoded[len(prompt):]`` would also eat the first characters
+    of the reply whenever the prompt contains special tokens.
+    """
+    return tokenizer.decode(output_ids[prompt_length:],
+                            skip_special_tokens=True).strip()
+
+
 def maybe_init_wandb(args) -> bool:
     """Initialize Weights & Biases run tracking when ``--wandb-project`` is set.
 

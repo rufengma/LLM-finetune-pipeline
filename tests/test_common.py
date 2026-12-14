@@ -25,6 +25,7 @@ from src.common import (  # noqa: E402
     CHATML_END,
     PROMPT_TEMPLATE,
     build_prompt,
+    decode_generated,
     default_target_modules,
     format_full_text,
     maybe_init_wandb,
@@ -216,3 +217,36 @@ class TestMaybeInitWandb:
         _, kwargs = fake.init.call_args
         assert kwargs["name"] is None
         assert kwargs["entity"] is None
+
+
+class _StubTokenizer:
+    """Minimal decode(): special ids vanish under skip_special_tokens,
+    mirroring a real ChatML tokenizer where <|im_start|>/<|im_end|> are
+    special tokens."""
+
+    _VOCAB = {1: "<|im_start|>", 2: "user", 3: "<|im_end|>",
+              4: "assistant", 5: "Hello", 6: " world", 7: "  "}
+
+    def decode(self, ids, skip_special_tokens=True):
+        return "".join(
+            self._VOCAB[i] for i in ids
+            if not (skip_special_tokens and i in (1, 3)))
+
+
+class TestDecodeGenerated:
+    def test_special_tokens_in_prompt_do_not_eat_reply_head(self):
+        # Regression: decoding the full sequence then slicing off
+        # len(prompt) characters over-slices, because skip_special_tokens
+        # removes the ChatML markers from the decoded prompt text.
+        tok = _StubTokenizer()
+        prompt_ids = [1, 2, 3, 4]  # <|im_start|>user<|im_end|>assistant
+        output_ids = prompt_ids + [5, 6, 3]  # reply + <|im_end|>
+        assert decode_generated(tok, output_ids, len(prompt_ids)) == "Hello world"
+
+    def test_empty_generation_is_empty_string(self):
+        tok = _StubTokenizer()
+        assert decode_generated(tok, [1, 2], 2) == ""
+
+    def test_reply_whitespace_is_stripped(self):
+        tok = _StubTokenizer()
+        assert decode_generated(tok, [2, 7, 5, 7], 1) == "Hello"
